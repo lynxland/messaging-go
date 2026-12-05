@@ -14,6 +14,7 @@ require (
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/klauspost/compress v1.19.2 // indirect
+	github.com/lynxland/messaging-go/contrib/kafkacommon v0.0.0-00010101000000-000000000000 // indirect
 	github.com/pierrec/lz4/v4 v4.1.34 // indirect
 	github.com/redis/go-redis/v9 v9.22.0 // indirect
 	github.com/segmentio/kafka-go v0.4.51 // indirect
@@ -30,6 +31,7 @@ require (
 replace (
 	github.com/lynxland/messaging-go => ../
 	github.com/lynxland/messaging-go/contrib/franz => ../contrib/franz
+	github.com/lynxland/messaging-go/contrib/kafkacommon => ../contrib/kafkacommon
 	github.com/lynxland/messaging-go/contrib/kafkago => ../contrib/kafkago
 	github.com/lynxland/messaging-go/contrib/redis => ../contrib/redis
 )

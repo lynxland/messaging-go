@@ -701,3 +701,213 @@ func testSingleSendReturnsPromptly(t *testing.T, e *env, d Driver) {
 		}
 	}
 }
+
+// testLag 覆盖：消费滞后量等于高水位减已提交位移。
+func testLag(t *testing.T, e *env, d Driver) {
+	if d.Lag == nil {
+		t.Skipf("driver does not report lag")
+	}
+	c := newCluster(t, e)
+	lagScenario(t, c, d, c.newTopic(t, 3), SenderOptions{}, ReceiverOptions{FromEarliest: true}, c.newGroup())
+}
+
+// testLagWithMapping 覆盖：按逻辑名查询滞后量，物理 topic 与消费组取自 Receiver 的配置。
+func testLagWithMapping(t *testing.T, e *env, d Driver) {
+	if d.Lag == nil {
+		t.Skipf("driver does not report lag")
+	}
+	c := newCluster(t, e)
+	topic := c.newTopic(t, 3)
+	const logical = "orders"
+	lagScenario(t, c, d, topic,
+		SenderOptions{LogicalTopic: logical, PhysicalTopic: topic},
+		ReceiverOptions{FromEarliest: true, LogicalTopic: logical, PhysicalTopic: topic, ExplicitGroup: c.newGroup()},
+		"")
+}
+
+// lagScenario 验证 destination 上的消费滞后量：消费组追平后为 0，积压多少条就报多少条，
+// 从未提交过位移的消费组报"未提交"而不是满额积压，不存在的 topic 报错。
+//
+// 滞后量是监控面最依赖的数字，而"未提交"与"积压全部消息"在 broker 看来都是没有已提交位移，
+// 必须由驱动区分开：前者取决于消费组从哪里开始消费，驱动无从得知。
+//
+// group 是查询滞后量时传给驱动的消费组名，已配置在 ropts 里时传空。
+func lagScenario(t *testing.T, c *cluster, d Driver, topic string, sopts SenderOptions, ropts ReceiverOptions, group string) {
+	t.Helper()
+	destination := topic
+	if sopts.LogicalTopic != "" {
+		destination = sopts.LogicalTopic
+	}
+	producer := c.sender(t, d, sopts)
+	query, err := d.NewReceiver(c.brokers, c.logger, ropts)
+	if err != nil {
+		t.Fatalf("new receiver: %v", err)
+	}
+	// plain 是不做任何映射的 Receiver，用来查询别的消费组与不存在的 topic。
+	plain, err := d.NewReceiver(c.brokers, c.logger, ReceiverOptions{})
+	if err != nil {
+		t.Fatalf("new receiver: %v", err)
+	}
+	lagOf := func(receiver messaging.Receiver, destination, group string) map[int32]int64 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		lags, err := d.Lag(ctx, receiver, destination, group)
+		if err != nil {
+			t.Fatalf("Lag(%q, %q): %v", destination, group, err)
+		}
+		return lags
+	}
+
+	// 每个 Key 一条消息：同样的 Key 始终落在同一个分区，第二批因此可以按 Key 推算每个分区的积压。
+	const keys = 60
+	batch := func() []*messaging.Message {
+		msgs := make([]*messaging.Message, keys)
+		for i := range msgs {
+			key := fmt.Sprintf("key-%02d", i)
+			msgs[i] = messaging.NewMessage([]byte(key), messaging.WithKey(key))
+		}
+		return msgs
+	}
+	consumeAll := func(want int) []item {
+		t.Helper()
+		got := newCollector()
+		consumer := c.consumer(t, d, ropts)
+		var opts []messaging.SubscribeOption
+		if group != "" {
+			opts = append(opts, messaging.WithGroup(group))
+		}
+		if err := consumer.Subscribe(destination, collectorHandler(got), opts...); err != nil {
+			t.Fatalf("Subscribe: %v", err)
+		}
+		startErr := start(t, consumer)
+		got.waitFor(t, want)
+		if err := stop(consumer); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		expectStopped(t, startErr)
+		return got.snapshot()
+	}
+
+	// 第一批：全部消费并提交后消费组追平，滞后量全为 0。
+	if err := producer.SendBatch(context.Background(), destination, batch()); err != nil {
+		t.Fatalf("SendBatch: %v", err)
+	}
+	partitionOf := map[string]int32{}
+	for _, it := range consumeAll(keys) {
+		partition, ok := d.Partition(it.msg)
+		if !ok {
+			t.Fatalf("partition metadata is missing: %v", it.msg.Metadata)
+		}
+		partitionOf[it.key] = partition
+	}
+	caughtUp := make(map[int32]int64, len(partitionOf))
+	for _, partition := range partitionOf {
+		caughtUp[partition] = 0
+	}
+	assertLag(t, lagOf(query, destination, group), caughtUp)
+
+	// 第二批：没有消费者在跑，每个分区的滞后量等于落到它上面的新消息数。
+	if err := producer.SendBatch(context.Background(), destination, batch()); err != nil {
+		t.Fatalf("SendBatch: %v", err)
+	}
+	backlog := make(map[int32]int64, len(caughtUp))
+	for _, partition := range partitionOf {
+		backlog[partition]++
+	}
+	assertLag(t, lagOf(query, destination, group), backlog)
+
+	// 追上第二批之后重新归零。
+	consumeAll(keys)
+	assertLag(t, lagOf(query, destination, group), caughtUp)
+
+	// 从未提交过位移的消费组：每个分区一项，值都是负数。
+	uncommitted := lagOf(plain, topic, c.newGroup())
+	if len(uncommitted) != len(caughtUp) {
+		t.Fatalf("a group that never committed got %d partitions (%v), want %d", len(uncommitted), uncommitted, len(caughtUp))
+	}
+	for partition, lag := range uncommitted {
+		if lag >= 0 {
+			t.Errorf("a group that never committed lags by %d on partition %d, want a negative value", lag, partition)
+		}
+	}
+
+	// 不存在的 topic 必须报错，不能悄悄返回空结果。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if lags, err := d.Lag(ctx, plain, uniqueName("lag-missing"), c.newGroup()); err == nil {
+		t.Fatalf("Lag of a missing topic = %v, want an error", lags)
+	}
+}
+
+// assertLag 断言每个分区恰好一项，且滞后量与 want 逐分区相等。
+func assertLag(t *testing.T, got, want map[int32]int64) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("Lag returned %d partitions (%v), want %d", len(got), got, len(want))
+	}
+	for partition, lag := range got {
+		if lag != want[partition] {
+			t.Errorf("partition %d lags by %d, want %d", partition, lag, want[partition])
+		}
+	}
+}
+
+// testCustomPartitioner 覆盖：通过配置替换分区算法后，有 Key 的消息按新算法落分区。
+//
+// 换分区算法通常是为了与旧系统保持一致。算法一旦没有真正生效，同一个 Key 的消息会分散到不同分区、
+// 失去顺序，而且没有任何报错，所以内置算法与函数分区器两种写法都要逐 Key 核对。
+func testCustomPartitioner(t *testing.T, e *env, d Driver) {
+	if d.PartitionOf == nil {
+		t.Skipf("driver does not expose its partitioner")
+	}
+	c := newCluster(t, e)
+	const partitions, keys, perKey = 4, 40, 3
+	topic := c.newTopic(t, partitions)
+	got := newCollector()
+	consumer := c.consumer(t, d, ReceiverOptions{FromEarliest: true})
+	if err := consumer.Subscribe(topic, collectorHandler(got), messaging.WithGroup(c.newGroup())); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	startErr := start(t, consumer)
+
+	for _, kind := range []CustomPartitioner{BuiltinPartitioner, FuncPartitioner} {
+		producer := c.sender(t, d, SenderOptions{Partitioner: kind})
+		msgs := make([]*messaging.Message, 0, keys*perKey)
+		for seq := range perKey {
+			for k := range keys {
+				key := fmt.Sprintf("key-%02d", k)
+				msgs = append(msgs, messaging.NewMessage([]byte(fmt.Sprintf("%d-%02d-%d", kind, k, seq)), messaging.WithKey(key)))
+			}
+		}
+		if err := producer.SendBatch(context.Background(), topic, msgs); err != nil {
+			t.Fatalf("SendBatch with partitioner %d: %v", kind, err)
+		}
+	}
+
+	got.waitFor(t, 2*keys*perKey)
+	if err := stop(consumer); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	expectStopped(t, startErr)
+
+	used := map[int32]bool{}
+	for _, it := range got.snapshot() {
+		partition, ok := d.Partition(it.msg)
+		if !ok {
+			t.Fatalf("partition metadata is missing: %v", it.msg.Metadata)
+		}
+		// 带序号的前缀区分两种写法：payload 形如 "<算法>-<Key 序号>-<轮次>"。
+		var kind CustomPartitioner
+		if _, err := fmt.Sscanf(it.payload, "%d-", &kind); err != nil {
+			t.Fatalf("payload %q: %v", it.payload, err)
+		}
+		if want := int32(d.PartitionOf(it.key, partitions)); partition != want {
+			t.Errorf("partitioner %d: key %s landed on partition %d, want %d", kind, it.key, partition, want)
+		}
+		used[partition] = true
+	}
+	if len(used) < 2 {
+		t.Fatalf("keys should spread over several partitions, got %v", used)
+	}
+}

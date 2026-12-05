@@ -3,6 +3,7 @@ go 1.25.0
 use (
 	.
 	./contrib/franz
+	./contrib/kafkacommon
 	./contrib/kafkago
 	./contrib/otel
 	./contrib/protobuf

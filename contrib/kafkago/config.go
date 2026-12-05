@@ -12,10 +12,12 @@
 //   - 连接参数相同的不同条目自动共享底层 Transport 与（配置相同时）Writer。
 //
 // 默认行为：
-//   - 生产端按 Key 做 Murmur2 哈希分区（与 Java 客户端一致），acks=all，BatchSize=100，BatchTimeout=1ms；
+//   - 生产端按 Key 做 Murmur2 哈希分区（与 Java 客户端一致；可用 ProducerConfig.Partitioner 更换），
+//     acks=all，BatchSize=100，BatchTimeout=1ms；
 //   - 消费端必须指定消费组（Topics[logical].Group > Subscribe WithGroup > Default.Group），
 //     新消费组从最新位置开始，位移在消息处理成功后同步提交（CommitInterval=0）；
-//   - 并发消费时按 Key 分配 worker，相同 Key 保持顺序（见 messaging.Subscription.Concurrency）。
+//   - 并发消费时按 Key 分配 worker，相同 Key 保持顺序（见 messaging.Subscription.Concurrency）；
+//   - Receiver.Lag 查询消费组在各分区上的滞后量，供监控采集使用。
 package kafkago
 
 import (
@@ -29,7 +31,7 @@ import (
 	"strings"
 	"time"
 
-	kafkacommon "github.com/lynxland/messaging-go/internal/kafkacommon"
+	kafkacommon "github.com/lynxland/messaging-go/contrib/kafkacommon"
 
 	kafka "github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/sasl"
@@ -47,6 +49,12 @@ type (
 	StartOffset = kafkacommon.StartOffset
 	// SCRAMAlgorithm 是 SCRAM 认证使用的哈希算法。
 	SCRAMAlgorithm = kafkacommon.SCRAMAlgorithm
+	// Partitioner 决定有 Key 的消息落在哪个分区，见 ProducerConfig.Partitioner。
+	Partitioner = kafkacommon.Partitioner
+	// FuncPartitioner 把函数适配为 Partitioner。
+	FuncPartitioner = kafkacommon.FuncPartitioner
+	// PartitionLag 是单个分区的消费滞后量，见 Receiver.Lag。
+	PartitionLag = kafkacommon.PartitionLag
 )
 
 const (
@@ -89,6 +97,9 @@ const (
 	MetaOffset = kafkacommon.MetaOffset
 	// MetaTimestamp 是 Metadata 中写入时间（time.Time）的键。
 	MetaTimestamp = kafkacommon.MetaTimestamp
+
+	// NoCommittedOffset 表示分区在所查询的消费组下从未提交过位移。
+	NoCommittedOffset = kafkacommon.NoCommittedOffset
 )
 
 var (
@@ -100,6 +111,13 @@ var (
 	Offset = kafkacommon.Offset
 	// Timestamp 返回消息写入 Kafka 的时间。
 	Timestamp = kafkacommon.Timestamp
+)
+
+var (
+	// Murmur2 是默认的分区算法：对 Key 做 Murmur2 哈希，与 Java 客户端一致，相同 Key 始终落在同一分区。
+	Murmur2 = kafkacommon.Murmur2
+	// FNV1a 对 Key 做 FNV-1a 哈希，与 sarama 的 HashPartitioner 一致。
+	FNV1a = kafkacommon.FNV1a
 )
 
 var (
@@ -186,6 +204,13 @@ type ProducerConfig struct {
 	BatchBytes int64
 	// BatchTimeout 发送前攒批的最长等待时间，默认 1ms。
 	BatchTimeout time.Duration
+	// Partitioner 决定有 Key 的消息落在哪个分区，nil 表示未设置（继承全局或默认 Murmur2，与 Java 客户端一致）。
+	// 内置算法见 Murmur2 / FNV1a；自定义算法用 FuncPartitioner 包装一个函数，或实现 Partitioner 接口。
+	//
+	// 无 Key 的消息不交给内置算法，仍由 kafka-go 随机选择分区；自定义实现会对每条消息调用（无 Key 时 key 为 nil），
+	// 返回值越界时按取模归一。自定义实现必须并发安全，并且只由 Key 决定结果：同一个 Key 必须始终落在同一个分区，
+	// 否则会失去顺序。使用函数形式的分区器时，该 topic 不与其他 topic 共享 Writer。
+	Partitioner Partitioner
 	// Configure 提供底层 kafka-go Writer 的直接修改入口，在内置字段之后调用。
 	// 若全局与 topic 均设置了 Configure，按"先全局、后 topic"的顺序依次调用。
 	Configure func(*kafka.Writer)
@@ -352,6 +377,7 @@ type resolvedProducer struct {
 	batchSize    int
 	batchBytes   int64
 	batchTimeout time.Duration
+	partitioner  Partitioner
 	configure    func(*kafka.Writer)
 }
 
@@ -362,6 +388,7 @@ type writerKey struct {
 	batchSize    int
 	batchBytes   int64
 	batchTimeout time.Duration
+	partitioner  Partitioner
 }
 
 func resolveProducerDefault(p ProducerConfig) (resolvedProducer, error) {
@@ -413,6 +440,9 @@ func mergeProducer(base resolvedProducer, ov ProducerConfig) (resolvedProducer, 
 	if ov.BatchTimeout > 0 {
 		out.batchTimeout = ov.BatchTimeout
 	}
+	if ov.Partitioner != nil {
+		out.partitioner = ov.Partitioner
+	}
 	out.configure = chainFunc(base.configure, ov.Configure)
 	return out, nil
 }
@@ -420,8 +450,8 @@ func mergeProducer(base resolvedProducer, ov ProducerConfig) (resolvedProducer, 
 func (p resolvedProducer) newWriter(conn resolvedConn, transport *kafka.Transport) *kafka.Writer {
 	w := &kafka.Writer{
 		Addr: kafka.TCP(conn.brokers...),
-		// kafka-go 默认的 RoundRobin 会忽略 Key；Murmur2 与 Java 客户端一致，保证相同 Key 落到相同分区。
-		Balancer:     &kafka.Murmur2Balancer{},
+		// 未设置分区器时用 kafka-go 的 Murmur2Balancer：它与 Java 客户端一致，保证相同 Key 落到相同分区。
+		Balancer:     p.balancer(),
 		BatchSize:    p.batchSize,
 		BatchBytes:   p.batchBytes,
 		BatchTimeout: p.batchTimeout,
@@ -435,6 +465,49 @@ func (p resolvedProducer) newWriter(conn resolvedConn, transport *kafka.Transpor
 		p.configure(w)
 	}
 	return w
+}
+
+// balancer 把分区器配置映射为 kafka-go 的 Balancer。
+//
+// 未设置时直接用 kafka-go 自带的 Murmur2，保持驱动原有行为。显式设置的分区器统一经
+// kafkacommon.Partitioner 计算，两个 Kafka 驱动因此得到完全相同的结果。
+func (p resolvedProducer) balancer() kafka.Balancer {
+	if p.partitioner == nil {
+		return &kafka.Murmur2Balancer{}
+	}
+	return &partitionerBalancer{partitioner: p.partitioner, keyless: &kafka.Murmur2Balancer{}}
+}
+
+// partitionerBalancer 把 kafkacommon.Partitioner 适配为 kafka.Balancer。
+//
+// 有 Key 的消息交给分区器。无 Key 的消息不交给内置算法（保持 kafka-go 随机选择分区的行为），
+// 自定义实现则会收到 key 为 nil 的调用，由它决定落点。
+type partitionerBalancer struct {
+	partitioner Partitioner
+	keyless     kafka.Balancer
+}
+
+// Balance 实现 kafka.Balancer。kafka-go 要求 Balancer 并发安全：内置算法无状态，
+// 自定义实现的并发安全由实现方保证。
+func (b *partitionerBalancer) Balance(msg kafka.Message, partitions ...int) int {
+	if len(partitions) == 0 {
+		return 0
+	}
+	if msg.Key == nil && kafkacommon.IsBuiltin(b.partitioner) {
+		return b.keyless.Balance(msg, partitions...)
+	}
+	n := len(partitions)
+	return partitions[kafkacommon.NormalizePartition(b.partitioner.Partition(msg.Key, n), n)]
+}
+
+// comparablePartitioner 判断分区器能否参与 Writer 的共享键：nil 与可比较类型的值可以；
+// 函数等不可比较的实现不行，带这类分区器的 topic 一律独占 Writer（与设置 Configure 时一致）。
+func comparablePartitioner(p Partitioner) bool {
+	if p == nil {
+		return true
+	}
+	t := reflect.TypeOf(p)
+	return t != nil && t.Comparable()
 }
 
 // resolvedConsumer 是填充默认值、合并覆盖并校验后的消费参数。

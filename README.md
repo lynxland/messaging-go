@@ -22,9 +22,9 @@ messaging-go/                        根模块 github.com/lynxland/messaging-go�
 ├── message.go marshaler.go …        核心包 messaging
 ├── memory/                          进程内引擎，用于单元测试
 ├── internal/loop/                   两个 Kafka 驱动共用的消费循环（分槽并发、位移追踪、提交）
-├── internal/kafkacommon/            两个 Kafka 驱动共用的配置枚举与消息元数据
 ├── internal/inttest/                各引擎共用的驱动契约与集成测试场景套件
 ├── go.work                          本地开发用的工作区，把下面各个模块和根模块放在一起
+├── contrib/kafkacommon/             独立模块：两个 Kafka 驱动共用的配置枚举、消息元数据、分区器与消费滞后量
 ├── contrib/kafkago/                 独立模块：Kafka 驱动 github.com/segmentio/kafka-go
 ├── contrib/franz/                   独立模块：Kafka 驱动 github.com/twmb/franz-go
 ├── contrib/redis/                   独立模块：Redis 引擎 github.com/redis/go-redis/v9（Streams / Pub/Sub / Shard Pub/Sub）
@@ -52,6 +52,9 @@ type Receiver interface {
 `internal/` 下的包是给 `contrib/` 里的引擎用的内部实现：它们的模块路径以根模块路径为前缀，
 按 Go 的 internal 规则可以跨模块导入，而业务代码的路径前缀不同，导入不到——所以它们
 不会成为公开 API，也不需要在各个驱动之间复制。
+
+`contrib/kafkacommon` 与之类似，是 `kafkago` / `franz` 共用的类型与算法；区别在于它是公开的独立模块，
+两个驱动包通过类型别名重新导出它的定义，业务代码在驱动包里就能拿到全部能力，通常不需要直接引入它。
 
 ### 安装
 
@@ -346,7 +349,7 @@ receiver, err := kafkago.NewReceiver(kafkago.ReceiverConfig{
 
 两者共用的默认行为：
 
-- 生产端 Murmur2 分区、`Acks=RequireAll`、不压缩；消费端必须指定消费组；
+- 生产端 Murmur2 分区（可用 `ProducerConfig.Partitioner` 更换，见「分区器」）、`Acks=RequireAll`、不压缩；消费端必须指定消费组；
 - 新消费组从**最新**位置开始（`StartAtLatest`，与 Java 的 `auto.offset.reset=latest` 一致），
   已有提交位移的组不受影响；需要从头消费时在 `ConsumerConfig` 中设 `StartOffset: StartAtEarliest`；
 - 拉取请求最长等待 500ms（`MaxWait`），位移默认推进即同步提交（`CommitInterval: 0`），可设为正时长按周期批量提交。
@@ -366,8 +369,57 @@ receiver, err := kafkago.NewReceiver(kafkago.ReceiverConfig{
 ### 配置项
 
 - **`ConnConfig`**：`Brokers`、`ClientID`、`TLS`、`SASL`（可用 `PlainAuth` / `SCRAMAuth` 构造）、`DialTimeout`（默认 10s）、`Logger`（默认 `slog.Default()`）。
-- **`ProducerConfig`**：`Topic`、`Conn`、`Acks`（默认 `RequireAll`）、`Compression`（默认 `NoCompression`）、`BatchSize`（仅 `kafkago`，默认 100）、`BatchBytes`（默认 1MB）、`BatchTimeout`（`kafkago` 默认 1ms；`franz` 默认 0，可用 `NoLinger` 覆写回 0）、`IdempotentWrite`（仅 `franz`）、`Configure` / `ClientOptions`。
+- **`ProducerConfig`**：`Topic`、`Conn`、`Acks`（默认 `RequireAll`）、`Compression`（默认 `NoCompression`）、`BatchSize`（仅 `kafkago`，默认 100）、`BatchBytes`（默认 1MB）、`BatchTimeout`（`kafkago` 默认 1ms；`franz` 默认 0，可用 `NoLinger` 覆写回 0）、`IdempotentWrite`（仅 `franz`）、`Partitioner`（默认 Murmur2，见「分区器」）、`Configure` / `ClientOptions`。
 - **`ConsumerConfig`**：`Topic`、`Group`、`Conn`、`StartOffset`（默认 `StartAtLatest`）、`CommitInterval`（默认 0，可用 `CommitImmediate` 覆写回 0）、`MaxWait`（默认 500ms）、`MinBytes`（默认 1）、`MaxBytes`（默认 10MB）、`DrainTimeout`（默认 30s）、`DisableWatchPartitionChanges`（仅 `kafkago`）、`Configure` / `ClientOptions`。
+
+### 分区器
+
+有 Key 的消息落在哪个分区由 `ProducerConfig.Partitioner` 决定，全局与按 topic 覆写均可：
+
+```go
+sender, err := kafkago.NewSender(kafkago.SenderConfig{
+	Conn: conn,
+	Default: kafkago.ProducerConfig{
+		// 与 sarama 的默认分区器一致：从旧系统迁移时，相同 Key 仍然落在相同分区。
+		Partitioner: kafkago.FNV1a,
+	},
+})
+```
+
+- 默认是 `Murmur2`（与 Java 客户端一致）；内置算法还有 `FNV1a`。自定义算法用 `FuncPartitioner`
+  包装一个函数，或实现 `Partitioner` 接口：`Partition(key []byte, n int) int`，返回 `[0, n)` 内的分区下标。
+- 两个驱动用的是同一份实现（`contrib/kafkacommon`），同一个 Key 在两边的落点完全相同；
+  内置算法与各自底层库的原生实现逐 Key 一致。
+- **无 Key 的消息不交给内置算法**，保持驱动原有的行为（`kafkago` 随机选择、`franz` 粘性分区）。
+  自定义实现会对每条消息调用，无 Key 时 `key` 为 `nil`。
+- 返回值越界时按取模归一，不会让生产端 panic。实现必须并发安全，并且只由 Key 决定结果：
+  同一个 Key 必须始终落在同一个分区，否则会失去顺序。
+- 函数形式的分区器无法参与底层 `Writer` / `kgo.Client` 的共享，使用它的 topic 独占一份；
+  内置算法与可比较的自定义类型不受影响。
+
+### 消费滞后量
+
+`Receiver.Lag` 查询消费组在每个分区上的滞后量，供监控采集（按采集周期定时调用）：
+
+```go
+lags, err := receiver.Lag(ctx, "order.events", "billing-service")
+for _, lag := range lags {
+	if lag.Lag == kafkago.NoCommittedOffset {
+		continue // 这个分区在该消费组下还没有提交过位移
+	}
+	lagGauge.Record(ctx, lag.Lag, attribute.Int("partition", int(lag.Partition)))
+}
+```
+
+- 返回目的地每个分区一项、按分区号升序的 `PartitionLag`：`High` 是高水位（下一条将被写入的位移），
+  `Committed` 是消费组已提交的位移，`Lag` 等于两者之差。
+- 消费组的解析与订阅一致（`Topics[destination].Group` > 参数 > `Default.Group`），逻辑名到物理 topic 的
+  映射也相同，所以用任意一个配置了该集群的 `Receiver` 都能查询。
+- 从未提交过位移的分区（包括消费组不存在的情况）`Committed` 与 `Lag` 都是 `NoCommittedOffset`（-1）。
+  此时积压了多少取决于消费组从哪里开始消费，驱动无从得知，调用方不应把它当成满额积压。
+  已提交位移超过高水位时（例如 topic 被删除重建）`Lag` 记为 0。
+- topic 在集群里不存在或查询失败时返回错误。
+- 每次调用都新建连接、查询完即关闭，并且只使用 `ConnConfig`。
 
 ### 订阅选项
 
@@ -567,8 +619,9 @@ go run ./tools/check           # 以上 + 单元测试 + 竞态检测 + 各模�
 ```
 
 最后一项专门抓跨模块的不兼容：子模块的集成测试引用了根模块 `internal/` 包的 API，
-`go build` 不编译 `_test` 文件抓不到它。它红了通常说明某个 contrib 的 `go.mod` 对根模块的
-引用落后于本地改动——按下面「发布流程」的两步走：先推根模块，再 `go run ./tools/check bump <commit>`。
+`go build` 不编译 `_test` 文件抓不到它。它红了通常说明某个 contrib 的 `go.mod` 对根模块或
+`contrib/kafkacommon` 的引用落后于本地改动——按下面「发布流程」的两步走：先推被引用的模块，
+再 `go run ./tools/check bump <commit 或 tag>`。
 
 需要真实服务的集成测试不在门禁里，见下一节。
 
@@ -607,6 +660,8 @@ stream，并在结束时尽力删除。
 - `UnreachableAtStartFails`（可选）：对"连接失败即不可恢复"的引擎，启动时引擎不可达必须让
   `Consumer.Start` 返回错误。Redis 的 Pub/Sub 需要它；Kafka 的 broker 短暂不可达是正常运维事件，
   驱动应无限重试，所以不接入。
+- 可选的能力场景：驱动在 `Driver` 上接入 `Lag`（消费滞后量）或 `PartitionOf`（自定义分区器下 Key 的
+  期望落点）后，自动获得对应的场景。两个 Kafka 驱动都接了。
 
 示例程序（`examples` 是独立模块，用 `replace` 指向仓库内的本地模块，克隆后可直接运行）：
 
@@ -624,8 +679,9 @@ go run ./examples/redis-consumer    # 同上；Pub/Sub 模式不需要消费组
 
 ```bash
 git tag -a v0.1.0 -m "v0.1.0"
+git tag -a contrib/kafkacommon/v0.1.0 -m "contrib/kafkacommon/v0.1.0"
 git tag -a contrib/kafkago/v0.1.0 -m "contrib/kafkago/v0.1.0"
-git push origin v0.1.0 contrib/kafkago/v0.1.0
+git push origin v0.1.0 contrib/kafkacommon/v0.1.0 contrib/kafkago/v0.1.0
 ```
 
 业务方按 tag 引用：
@@ -635,29 +691,36 @@ go get github.com/lynxland/messaging-go@v0.1.0
 go get github.com/lynxland/messaging-go/contrib/kafkago@v0.1.0
 ```
 
-每个 contrib 模块的 `go.mod` 都引用根模块的一个**已发布版本**。根模块有改动时按这个顺序发布：
-合并到 `main` → 给根模块打 tag → 把各 contrib 模块里对根模块的引用升到这个 tag → 给 contrib 模块打 tag。
+会被其他模块引用的有两个：根模块，以及 `contrib/kafkacommon`（`kafkago` / `franz` 依赖它）。
+其余模块的 `go.mod` 引用的都是它们的**已发布版本**，所以有改动时按这个顺序发布：
+合并到 `main` → 打 tag → 把各子模块里对它们的引用升到这个 tag → 给其余 contrib 模块打 tag。
 引用不升上去，业务方引用 contrib 模块时拿到的就是旧的根模块；用到根模块新包的测试代码
 也只能在仓库内运行，脱离工作区会找不到这个包——门禁的 standalone vet 会在推送前拦住它。
-升级引用用 `tools/check bump`，它会在 `GOWORK=off` 下逐个模块执行 `go get` + `go mod tidy`
-（直接 `go get` 不行：工作区开启时 `go.work` 接管解析、`go.mod` 不会变）：
+
+升级引用用 `tools/check bump`（在 `GOWORK=off` 下操作：工作区开启时 `go.work` 接管解析、`go.mod` 不会变）：
 
 ```bash
 go run ./tools/check bump vX.Y.Z        # 或 main 上的提交
 ```
 
+它先向 go 查询每个被引用的模块在这个提交上的版本——模块自己的 tag 指向它时是 tag 名，否则是伪版本
+（各模块的 tag 版本号不必一致）——再用 `go mod edit` 写进各子模块的 `go.mod` 并执行 `go mod tidy`。
+用 `go mod edit` 而不是 `go get`，是因为新模块首次发布前各 `go.mod` 里留着解析不到的占位版本，
+`go get` 一加载模块图就会失败。全部版本解析成功之前它不改任何文件。解析要从远端拉取提交，
+本机需要能把 `github.com/lynxland/*` 当私有模块处理（`GOPRIVATE`）。
+
 不打 tag 也可以直接引用 `main` 上的提交（解析为伪版本 `v0.1.1-0.<时间>-<hash>`），
 适合在两个正式版本之间同步 contrib 模块；对外发布仍以 tag 为准。
 
-**根模块改动涉及两步推送，中间那一次门禁会红**：`go get` 只能解析远程上已有的提交，所以必须
-先把根模块改动推上去，才能升各 contrib 的引用；而第一步推上去之后、引用升上去之前，
+**根模块或 `contrib/kafkacommon` 的改动涉及两步推送，中间那一次门禁会红**：版本只能解析远程上
+已有的提交，所以必须先把这些改动推上去，才能升其余模块的引用；而第一步推上去之后、引用升上去之前，
 standalone vet 恰好是红的。这是流程固有的，不是出错：
 
 ```bash
-# 1. 根模块改动：pre-push 会在 standalone vet 红于"引用落后"，这是预期的，用 --no-verify 推这一次
+# 1. 被引用模块的改动：pre-push 会在 standalone vet 红于"引用落后"，这是预期的，用 --no-verify 推这一次
 git push --no-verify origin main
 # 2. 升引用（commit 必须已在远程，bump 会校验），然后正常提交推送，门禁全绿
-go run ./tools/check bump <commit>
+go run ./tools/check bump <commit 或 tag>
 git add <各 go.mod / go.sum> && git commit && git push
 ```
 

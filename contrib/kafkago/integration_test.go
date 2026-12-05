@@ -32,12 +32,32 @@ func TestIntegration(t *testing.T) {
 		Topic:     kafkago.Topic,
 		Partition: kafkago.Partition,
 		Offset:    kafkago.Offset,
+		Lag: func(ctx context.Context, receiver messaging.Receiver, destination, group string) (map[int32]int64, error) {
+			lags, err := receiver.(*kafkago.Receiver).Lag(ctx, destination, group)
+			if err != nil {
+				return nil, err
+			}
+			byPartition := make(map[int32]int64, len(lags))
+			for _, lag := range lags {
+				byPartition[lag.Partition] = lag.Lag
+			}
+			return byPartition, nil
+		},
+		PartitionOf: func(key string, n int) int {
+			return kafkago.FNV1a.Partition([]byte(key), n)
+		},
 	})
 }
 
 func newSender(brokers []string, logger *slog.Logger, opts inttest.SenderOptions) (messaging.Sender, error) {
 	cfg := kafkago.SenderConfig{
 		Conn: kafkago.ConnConfig{Brokers: brokers, Logger: logger},
+	}
+	switch opts.Partitioner {
+	case inttest.BuiltinPartitioner:
+		cfg.Default.Partitioner = kafkago.FNV1a
+	case inttest.FuncPartitioner:
+		cfg.Default.Partitioner = kafkago.FuncPartitioner(kafkago.FNV1a.Partition)
 	}
 	if opts.LogicalTopic != "" {
 		cfg.Topics = map[string]kafkago.ProducerConfig{

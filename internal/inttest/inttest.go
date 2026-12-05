@@ -54,7 +54,19 @@ type ReceiverOptions struct {
 type SenderOptions struct {
 	LogicalTopic  string
 	PhysicalTopic string
+	// Partitioner 让生产端替换默认的分区算法，零值表示沿用驱动默认值。
+	Partitioner CustomPartitioner
 }
+
+// CustomPartitioner 描述场景里让生产端换用的分区算法。
+type CustomPartitioner int
+
+const (
+	// BuiltinPartitioner 使用驱动内置的 FNV1a（与 sarama 的默认算法一致）。
+	BuiltinPartitioner CustomPartitioner = iota + 1
+	// FuncPartitioner 使用一个与 FNV1a 等价的函数分区器。
+	FuncPartitioner
+)
 
 // Driver 描述一个参与测试的引擎驱动。
 type Driver struct {
@@ -82,6 +94,12 @@ type Driver struct {
 	Topic     func(msg *messaging.Message) (string, bool)
 	Partition func(msg *messaging.Message) (int32, bool)
 	Offset    func(msg *messaging.Message) (int64, bool)
+	// Lag 查询消费组 group 在 destination 各分区上的滞后量（高水位减已提交位移），返回分区号到滞后量的
+	// 映射，topic 的每个分区一项；分区在该消费组下从未提交过位移时值为负数。为 nil 时跳过 Lag 场景。
+	Lag func(ctx context.Context, receiver messaging.Receiver, destination, group string) (map[int32]int64, error)
+	// PartitionOf 返回 key 在 n 个分区里按驱动的 FNV1a 算法应落的分区下标，供 CustomPartitioner 场景核对。
+	// 为 nil 时跳过该场景。
+	PartitionOf func(key string, n int) int
 }
 
 // Run 在驱动 d 上运行契约场景；Driver 提供了管理客户端且设置了引擎地址时再运行消息语义场景。
@@ -127,6 +145,9 @@ var semanticScenarios = []struct {
 	{"GroupsEachReceiveEverything", testGroupsBroadcast},
 	{"InterruptedHandlerIsNotCommitted", testInterruptedHandler},
 	{"SingleSendReturnsPromptly", testSingleSendReturnsPromptly},
+	{"Lag", testLag},
+	{"LagWithLogicalToPhysicalTopicMapping", testLagWithMapping},
+	{"CustomPartitioner", testCustomPartitioner},
 }
 
 // env 保存一轮测试共用的 broker 地址与管理客户端。

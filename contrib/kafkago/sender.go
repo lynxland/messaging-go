@@ -81,7 +81,7 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 
 	writerCache := map[writerKey]*kafka.Writer{}
 	getWriter := func(conn resolvedConn, p resolvedProducer) *kafka.Writer {
-		if p.configure == nil {
+		if p.configure == nil && comparablePartitioner(p.partitioner) {
 			if ck, ok := conn.dedupKey(); ok {
 				wk := writerKey{
 					conn:         ck,
@@ -90,6 +90,7 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 					batchSize:    p.batchSize,
 					batchBytes:   p.batchBytes,
 					batchTimeout: p.batchTimeout,
+					partitioner:  p.partitioner,
 				}
 				if w, exists := writerCache[wk]; exists {
 					return w

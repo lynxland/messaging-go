@@ -1,7 +1,8 @@
-// Package kafkacommon 存放两个 Kafka 驱动包（kafkago / franz）共用的类型：配置枚举与消息元数据。
+// Package kafkacommon 存放两个 Kafka 驱动包（kafkago / franz）共用的类型与算法：配置枚举、消息元数据、
+// 分区器与消费滞后量。
 //
 // 两个驱动包通过类型别名重新导出这里的定义，保证它们的语义完全一致，
-// 业务代码在两个驱动之间切换时无需修改。
+// 业务代码在两个驱动之间切换时无需修改，通常也不需要直接引入本模块。
 package kafkacommon
 
 import (

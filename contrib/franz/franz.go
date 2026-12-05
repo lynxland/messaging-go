@@ -65,7 +65,7 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 	}
 
 	getClient := func(conn resolvedConn, p resolvedProducer) (*kgo.Client, error) {
-		if len(p.clientOpts) == 0 {
+		if len(p.clientOpts) == 0 && comparablePartitioner(p.partitioner) {
 			if ck, ok := conn.dedupKey(); ok {
 				key := clientKey{
 					conn:         ck,
@@ -74,6 +74,7 @@ func NewSender(cfg SenderConfig) (*Sender, error) {
 					batchBytes:   p.batchBytes,
 					batchTimeout: p.batchTimeout,
 					idempotent:   p.idempotent,
+					partitioner:  p.partitioner,
 				}
 				if cl, exists := clientCache[key]; exists {
 					return cl, nil

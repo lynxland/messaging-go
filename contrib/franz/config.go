@@ -11,11 +11,13 @@
 //   - 连接与发送配置相同的不同条目自动共享同一个底层 kgo.Client，避免连接放大。
 //
 // 默认行为：
-//   - 生产端按 Key 做 Murmur2 哈希分区（与 Java 客户端一致），acks=all，不攒批；
+//   - 生产端按 Key 做 Murmur2 哈希分区（与 Java 客户端一致；可用 ProducerConfig.Partitioner 更换），
+//     acks=all，不攒批；
 //   - 消费端必须指定消费组（Topics[logical].Group > Subscribe WithGroup > Default.Group），
 //     新消费组从最新位置开始；分区分配策略为 Range + RoundRobin（eager，与 kafka-go / Java 默认兼容）；
 //   - 关闭 franz-go 自带的 autocommit，位移只在消息处理成功后由 internal/loop 显式提交（支持 CommitInterval）；
-//   - 并发消费时按 Key 分配 worker，相同 Key 保持顺序（见 messaging.Subscription.Concurrency）。
+//   - 并发消费时按 Key 分配 worker，相同 Key 保持顺序（见 messaging.Subscription.Concurrency）；
+//   - Receiver.Lag 查询消费组在各分区上的滞后量，供监控采集使用。
 package franz
 
 import (
@@ -34,7 +36,7 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 	"github.com/twmb/franz-go/pkg/sasl/scram"
 
-	kafkacommon "github.com/lynxland/messaging-go/internal/kafkacommon"
+	kafkacommon "github.com/lynxland/messaging-go/contrib/kafkacommon"
 )
 
 // 与 kafkago 包共享的类型：在两个驱动之间切换时无需修改业务代码。
@@ -47,6 +49,12 @@ type (
 	StartOffset = kafkacommon.StartOffset
 	// SCRAMAlgorithm 是 SCRAM 认证使用的哈希算法。
 	SCRAMAlgorithm = kafkacommon.SCRAMAlgorithm
+	// Partitioner 决定有 Key 的消息落在哪个分区，见 ProducerConfig.Partitioner。
+	Partitioner = kafkacommon.Partitioner
+	// FuncPartitioner 把函数适配为 Partitioner。
+	FuncPartitioner = kafkacommon.FuncPartitioner
+	// PartitionLag 是单个分区的消费滞后量，见 Receiver.Lag。
+	PartitionLag = kafkacommon.PartitionLag
 )
 
 const (
@@ -91,6 +99,9 @@ const (
 	MetaOffset = kafkacommon.MetaOffset
 	// MetaTimestamp 是 Metadata 中写入时间（time.Time）的键。
 	MetaTimestamp = kafkacommon.MetaTimestamp
+
+	// NoCommittedOffset 表示分区在所查询的消费组下从未提交过位移。
+	NoCommittedOffset = kafkacommon.NoCommittedOffset
 )
 
 var (
@@ -102,6 +113,13 @@ var (
 	Offset = kafkacommon.Offset
 	// Timestamp 返回消息写入 Kafka 的时间。
 	Timestamp = kafkacommon.Timestamp
+)
+
+var (
+	// Murmur2 是默认的分区算法：对 Key 做 Murmur2 哈希，与 Java 客户端一致，相同 Key 始终落在同一分区。
+	Murmur2 = kafkacommon.Murmur2
+	// FNV1a 对 Key 做 FNV-1a 哈希，与 sarama 的 HashPartitioner 一致。
+	FNV1a = kafkacommon.FNV1a
 )
 
 var (
@@ -181,6 +199,13 @@ type ProducerConfig struct {
 	BatchTimeout time.Duration
 	// IdempotentWrite 是否启用幂等生产（默认 false；开启时 Acks 必须为 RequireAll）。
 	IdempotentWrite bool
+	// Partitioner 决定有 Key 的消息落在哪个分区，nil 表示未设置（继承全局或默认 Murmur2，与 Java 客户端一致）。
+	// 内置算法见 Murmur2 / FNV1a；自定义算法用 FuncPartitioner 包装一个函数，或实现 Partitioner 接口。
+	//
+	// 无 Key 的消息不交给内置算法，仍由 franz-go 粘性随机选择分区；自定义实现会对每条消息调用（无 Key 时 key 为 nil），
+	// 返回值越界时按取模归一。自定义实现必须并发安全，并且只由 Key 决定结果：换批次时同一条消息可能被再问一次，
+	// 答案必须相同。使用函数形式的分区器时，该 topic 不与其他 topic 共享底层 Client。
+	Partitioner Partitioner
 	// ClientOptions 提供底层 franz-go 选项的直接入口，在内置选项之后应用。
 	// 若全局与 topic 均设置了 ClientOptions，按"先全局、后 topic"的顺序追加。
 	ClientOptions []kgo.Opt
@@ -339,6 +364,7 @@ type resolvedProducer struct {
 	batchBytes   int32
 	batchTimeout time.Duration
 	idempotent   bool
+	partitioner  Partitioner
 	clientOpts   []kgo.Opt
 }
 
@@ -349,6 +375,7 @@ type clientKey struct {
 	batchBytes   int32
 	batchTimeout time.Duration
 	idempotent   bool
+	partitioner  Partitioner
 }
 
 func resolveProducerDefault(p ProducerConfig) (resolvedProducer, error) {
@@ -400,6 +427,9 @@ func mergeProducer(base resolvedProducer, ov ProducerConfig) (resolvedProducer, 
 	if out.idempotent && out.acks != RequireAll {
 		return resolvedProducer{}, errors.New("messaging/franz: idempotent write requires Acks=RequireAll")
 	}
+	if ov.Partitioner != nil {
+		out.partitioner = ov.Partitioner
+	}
 	if len(base.clientOpts) > 0 || len(ov.ClientOptions) > 0 {
 		merged := make([]kgo.Opt, 0, len(base.clientOpts)+len(ov.ClientOptions))
 		merged = append(merged, base.clientOpts...)
@@ -411,8 +441,7 @@ func mergeProducer(base resolvedProducer, ov ProducerConfig) (resolvedProducer, 
 
 func (p resolvedProducer) producerOpts(conn resolvedConn) []kgo.Opt {
 	opts := append(conn.commonOpts(conn.logger),
-		// 与 Java 客户端的默认分区器一致：相同 Key 落到相同分区，没有 Key 时粘性随机。
-		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
+		kgo.RecordPartitioner(p.kafkaPartitioner()),
 		kgo.RequiredAcks(acksToKgo(p.acks)),
 		kgo.ProducerBatchCompression(compressionToKgo(p.compression)),
 		kgo.ProducerBatchMaxBytes(p.batchBytes),
@@ -426,6 +455,61 @@ func (p resolvedProducer) producerOpts(conn resolvedConn) []kgo.Opt {
 		opts = append(opts, kgo.DisableIdempotentWrite())
 	}
 	return append(opts, p.clientOpts...)
+}
+
+// kafkaPartitioner 把分区器配置映射为 franz-go 的 Partitioner。
+//
+// 未设置时直接用 franz-go 自带的 StickyKeyPartitioner，保持驱动原有行为。显式设置的分区器统一经
+// kafkacommon.Partitioner 计算，两个 Kafka 驱动因此得到完全相同的结果。
+func (p resolvedProducer) kafkaPartitioner() kgo.Partitioner {
+	if p.partitioner == nil {
+		return kgo.StickyKeyPartitioner(nil)
+	}
+	return &partitionerAdapter{partitioner: p.partitioner, keyless: kgo.StickyPartitioner()}
+}
+
+// partitionerAdapter 把 kafkacommon.Partitioner 适配为 kgo.Partitioner。
+type partitionerAdapter struct {
+	partitioner Partitioner
+	keyless     kgo.Partitioner
+}
+
+// ForTopic 实现 kgo.Partitioner：每个 topic 一个独立的分区器，无 Key 消息的粘性状态因此按 topic 隔离。
+func (a *partitionerAdapter) ForTopic(topic string) kgo.TopicPartitioner {
+	return &topicPartitioner{partitioner: a.partitioner, keyless: a.keyless.ForTopic(topic)}
+}
+
+type topicPartitioner struct {
+	partitioner Partitioner
+	keyless     kgo.TopicPartitioner
+}
+
+// RequiresConsistency 实现 kgo.TopicPartitioner：决定在"全部分区"还是"当前可写的分区"里选。
+// 有 Key 的消息必须在全部分区里选，目标分区暂时不可写时等待而不是换一个，否则同一个 Key 可能落到不同分区。
+// 自定义实现对无 Key 的消息也要做决定，同样必须在全部分区里选。
+func (t *topicPartitioner) RequiresConsistency(r *kgo.Record) bool {
+	return r.Key != nil || !kafkacommon.IsBuiltin(t.partitioner)
+}
+
+// Partition 实现 kgo.TopicPartitioner。franz-go 保证同一个 topic 的分区器不会被并发调用。
+//
+// 有 Key 的消息交给分区器。无 Key 的消息不交给内置算法（保持 franz-go 粘性随机选择分区的行为），
+// 自定义实现则会收到 key 为 nil 的调用，由它决定落点。
+func (t *topicPartitioner) Partition(r *kgo.Record, n int) int {
+	if r.Key == nil && kafkacommon.IsBuiltin(t.partitioner) {
+		return t.keyless.Partition(r, n)
+	}
+	return kafkacommon.NormalizePartition(t.partitioner.Partition(r.Key, n), n)
+}
+
+// comparablePartitioner 判断分区器能否参与 Client 的共享键：nil 与可比较类型的值可以；
+// 函数等不可比较的实现不行，带这类分区器的 topic 一律独占 Client（与设置 ClientOptions 时一致）。
+func comparablePartitioner(p Partitioner) bool {
+	if p == nil {
+		return true
+	}
+	t := reflect.TypeOf(p)
+	return t != nil && t.Comparable()
 }
 
 type resolvedConsumer struct {

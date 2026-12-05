@@ -33,12 +33,32 @@ func TestIntegration(t *testing.T) {
 		Topic:     franz.Topic,
 		Partition: franz.Partition,
 		Offset:    franz.Offset,
+		Lag: func(ctx context.Context, receiver messaging.Receiver, destination, group string) (map[int32]int64, error) {
+			lags, err := receiver.(*franz.Receiver).Lag(ctx, destination, group)
+			if err != nil {
+				return nil, err
+			}
+			byPartition := make(map[int32]int64, len(lags))
+			for _, lag := range lags {
+				byPartition[lag.Partition] = lag.Lag
+			}
+			return byPartition, nil
+		},
+		PartitionOf: func(key string, n int) int {
+			return franz.FNV1a.Partition([]byte(key), n)
+		},
 	})
 }
 
 func newSender(brokers []string, logger *slog.Logger, opts inttest.SenderOptions) (messaging.Sender, error) {
 	cfg := franz.SenderConfig{
 		Conn: franz.ConnConfig{Brokers: brokers, Logger: logger},
+	}
+	switch opts.Partitioner {
+	case inttest.BuiltinPartitioner:
+		cfg.Default.Partitioner = franz.FNV1a
+	case inttest.FuncPartitioner:
+		cfg.Default.Partitioner = franz.FuncPartitioner(franz.FNV1a.Partition)
 	}
 	if opts.LogicalTopic != "" {
 		cfg.Topics = map[string]franz.ProducerConfig{
@@ -85,9 +105,10 @@ func newAdmin(brokers []string) inttest.Admin {
 }
 
 func (a *admin) CreateTopic(ctx context.Context, name string, partitions int) error {
-	resp, err := (&kmsg.CreateTopicsRequest{
-		Topics: []kmsg.CreateTopicsRequestTopic{{Topic: name, NumPartitions: int32(partitions), ReplicationFactor: 1}},
-	}).RequestWith(ctx, a.client)
+	// 必须用 NewPtr 取默认超时：零值请求的 TimeoutMillis 是 0，Kafka 4.4 会直接回 REQUEST_TIMED_OUT。
+	req := kmsg.NewPtrCreateTopicsRequest()
+	req.Topics = []kmsg.CreateTopicsRequestTopic{{Topic: name, NumPartitions: int32(partitions), ReplicationFactor: 1}}
+	resp, err := req.RequestWith(ctx, a.client)
 	if err != nil {
 		return err
 	}
@@ -128,7 +149,9 @@ func leadersElected(partitions []kmsg.MetadataResponseTopicPartition, want int) 
 }
 
 func (a *admin) DeleteTopics(ctx context.Context, names []string) error {
-	req := &kmsg.DeleteTopicsRequest{TopicNames: names} // v0-v5 使用的字段
+	// 与 CreateTopic 同理，用 NewPtr 取默认超时。
+	req := kmsg.NewPtrDeleteTopicsRequest()
+	req.TopicNames = names // v0-v5 使用的字段
 	// franz-go 会与 broker 协商到双方都支持的最高版本；v6+ 只序列化 Topics、忽略 TopicNames，
 	// 所以两套字段都要填，否则在支持新版本的 broker 上会静默地什么都不删。
 	for _, name := range names {
