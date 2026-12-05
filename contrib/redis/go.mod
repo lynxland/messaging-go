@@ -3,8 +3,8 @@ module github.com/lynxland/messaging-go/contrib/redis
 go 1.25.0
 
 require (
-	github.com/lynxland/messaging-go v0.1.1-0.20261204012229-ac84221c8562
 	github.com/alicebob/miniredis/v2 v2.41.0
+	github.com/lynxland/messaging-go v0.0.0-20261205183108-071d5cf71c4e
 	github.com/redis/go-redis/v9 v9.22.0
 )
 
