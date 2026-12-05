@@ -1,0 +1,4 @@
+# 文本文件统一使用 LF：仓库里存的、检出到工作区的都是 LF。
+# 本机 git 若配置了 core.autocrlf=true，检出时会把文本文件改成 CRLF，
+# 导致 gofmt -l 把整个仓库报成"未格式化"；这里的设置优先于本机配置。
+* text=auto eol=lf

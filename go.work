@@ -1,0 +1,11 @@
+go 1.25.0
+
+use (
+	.
+	./contrib/franz
+	./contrib/kafkago
+	./contrib/otel
+	./contrib/protobuf
+	./contrib/redis
+	./examples
+)
